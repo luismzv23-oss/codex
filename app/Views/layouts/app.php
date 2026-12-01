@@ -329,6 +329,8 @@ if (auth_check() && !$isPopup) {
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/tom-select@2.3.1/dist/js/tom-select.complete.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.6/dist/chart.umd.min.js" defer></script>
+    <script src="<?= base_url('assets/js/codex-charts.js') . '?v=' . @filemtime(FCPATH . 'assets/js/codex-charts.js') ?>" defer></script>
     <script>
         document.addEventListener('DOMContentLoaded', () => {
             document.querySelectorAll('.select-search').forEach((el) => {

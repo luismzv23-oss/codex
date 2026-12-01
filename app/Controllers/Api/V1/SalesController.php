@@ -1373,6 +1373,7 @@ class SalesController extends BaseApiController
             $update['cae'] = $result['cae'];
             $update['cae_due_date'] = $result['cae_due_date'] ?? null;
             $update['arca_authorized_at'] = $result['authorized_at'] ?? date('Y-m-d H:i:s');
+            $update += \App\Libraries\ArcaService::voucherColumns($result);
         }
 
         (new SaleModel())->update($sale['id'], $update);

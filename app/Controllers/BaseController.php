@@ -21,7 +21,7 @@ use Psr\Log\LoggerInterface;
  */
 abstract class BaseController extends Controller
 {
-    protected $helpers = ['url', 'form', 'auth'];
+    protected $helpers = ['url', 'form', 'auth', 'chart'];
     protected $session;
     protected ?array $currentUser = null;
 

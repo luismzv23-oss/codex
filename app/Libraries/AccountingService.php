@@ -256,6 +256,8 @@ class AccountingService
 
         $document = !empty($sale['document_type_id']) ? $db->table('sales_document_types')->where('company_id', $companyId)->where('id', $sale['document_type_id'])->get()->getRowArray() : null;
         if ($document && DeliveryNoteService::isDelivery($document)) return ['ok' => true, 'delivery_note' => true];
+        // La NC se contabiliza como reverso en syncSaleReturn(), no como venta.
+        if (($document['category'] ?? '') === 'credit_note') return ['ok' => true, 'credit_note' => true];
 
         if (!$db->transBegin()) {
             throw new \RuntimeException('No se pudo iniciar la contabilidad de la venta.');

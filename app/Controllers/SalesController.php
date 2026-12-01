@@ -6,6 +6,7 @@ use App\Libraries\SalesIntegrityService;
 
 use App\Libraries\AccountingService;
 use App\Libraries\ArcaService;
+use App\Libraries\SalesCreditNoteService;
 use App\Libraries\CashService;
 use App\Models\CashCheckModel;
 use App\Models\CashPaymentGatewayModel;
@@ -1915,6 +1916,10 @@ class SalesController extends BaseController
             return redirect()->to($this->salesRoute('ventas', $context['company']['id']))->with('error', 'El comprobante destino no esta disponible.');
         }
 
+        if (($targetDocument['category'] ?? '') === 'credit_note') {
+            return redirect()->to($this->salesRoute('ventas/' . $id . '/devolucion', $context['company']['id']));
+        }
+
         $sourceDoc = (new SalesDocumentTypeModel())->find($sourceSale['document_type_id']);
         if ($sourceDoc && \App\Libraries\DeliveryNoteService::isDelivery($sourceDoc) && ($targetDocument['category'] ?? '') === 'invoice') {
             return redirect()->to(site_url('ventas/remitos/sale/' . $id . '/facturar') . '?' . http_build_query(['company_id' => $context['company']['id'], 'mode' => 'total', 'popup' => $this->isPopupRequest() ? '1' : '0']));
@@ -2024,6 +2029,12 @@ class SalesController extends BaseController
         $doc = !empty($sale['document_type_id']) ? (new SalesDocumentTypeModel())->find($sale['document_type_id']) : null;
         if ($doc && \App\Libraries\DeliveryNoteService::isDelivery($doc)) {
             return $this->cancelDeliveryNote('sale', $id);
+        }
+        if (($doc['category'] ?? '') === 'credit_note' && ($sale['status'] ?? '') !== 'draft') {
+            return redirect()->to($this->salesRoute('ventas', $context['company']['id']))->with('error', 'Una nota de crédito emitida no se cancela: para revertirla emití una nota de débito sobre la factura.');
+        }
+        if (($sale['status'] ?? '') !== 'draft' && db_connect()->table('sale_returns')->where('sale_id', $id)->where('status', 'confirmed')->where('credit_note_sale_id IS NOT NULL', null, false)->countAllResults() > 0) {
+            return redirect()->to($this->salesRoute('ventas', $context['company']['id']))->with('error', 'La venta tiene notas de crédito fiscales emitidas: acreditá el saldo restante con otra nota de crédito en lugar de cancelarla.');
         }
         (new \App\Libraries\DeliveryNoteInvoicingService())->assertInvoiceCanCancel($context['company']['id'], $sale);
         (new \App\Libraries\SalesCollectionService())->assertSaleCanCancel($context['company']['id'], $id);
@@ -2155,19 +2166,28 @@ class SalesController extends BaseController
             return $context;
         }
 
-        $sale = $this->ownedSale($context['company']['id'], $id);
+        $companyId = $context['company']['id'];
+        $sale = $this->ownedSale($companyId, $id);
         if (!$sale || !in_array($sale['status'], ['confirmed', 'returned_partial'], true)) {
-            return redirect()->to($this->salesRoute('ventas', $context['company']['id']))->with('error', 'La venta no admite devoluciones.');
+            return redirect()->to($this->salesRoute('ventas', $companyId))->with('error', 'La venta no admite notas de crédito.');
         }
 
+        $sourceDocument = !empty($sale['document_type_id']) ? (new SalesDocumentTypeModel())->find($sale['document_type_id']) : null;
+        $fiscal = in_array($sourceDocument['category'] ?? '', ['invoice', 'ticket'], true);
+        $settings = $this->salesSettings($companyId);
+
         return view('sales/forms/return', [
-            'pageTitle' => 'Registrar devolucion',
+            'pageTitle' => 'Nota de crédito',
             'sale' => $sale,
             'saleItems' => $this->saleItems($id),
-            'warehouses' => $this->salesWarehouses($context['company']['id']),
+            'warehouses' => $this->salesWarehouses($companyId),
             'formAction' => site_url('ventas/' . $id . '/devolucion'),
-            'companyId' => $context['company']['id'],
+            'companyId' => $companyId,
             'isPopup' => $this->isPopupRequest(),
+            'creditNoteCode' => $fiscal ? SalesCreditNoteService::creditNoteTypeFor($sourceDocument, $sale, $settings) : null,
+            'creditNoteBlocked' => $fiscal ? $this->creditNoteBlockReason($sale, $sourceDocument, $settings) : null,
+            'paidTotal' => \App\Libraries\PaymentIntegrityService::paid($this->salePayments($id)),
+            'anonymousCustomer' => SalesCreditNoteService::isAnonymousCustomer($sale),
         ]);
     }
 
@@ -2175,13 +2195,37 @@ class SalesController extends BaseController
     {
         $context = $this->salesContext('manage');
         if ($context instanceof RedirectResponse) { return $context; }
+        $companyId = $context['company']['id'];
         try {
-            return (new SalesIntegrityService())->locked(db_connect(), 'sales', $context['company']['id'], $id, ['confirmed', 'returned_partial'], function () use ($id) {
+            $result = (new SalesIntegrityService())->locked(db_connect(), 'sales', $companyId, $id, ['confirmed', 'returned_partial'], function () use ($id) {
                 return $this->storeReturnLocked($id);
             });
         } catch (\Throwable $e) {
-            return redirect()->back()->with('error', $e->getMessage());
+            return redirect()->back()->withInput()->with('error', $e->getMessage());
         }
+        if ($result instanceof RedirectResponse) {
+            return $result;
+        }
+
+        // La autorización fiscal se pide con la operación ya confirmada.
+        $message = $result['message'];
+        if (!empty($result['credit_note_id']) && $result['authorize']) {
+            $arca = $this->authorizeSaleInArca($companyId, $this->ownedSale($companyId, $result['credit_note_id']));
+            $message .= !empty($arca['cae'])
+                ? ' Autorizada en ARCA, CAE ' . $arca['cae'] . '.'
+                : ' ARCA no la autorizó (' . ($arca['message'] ?? 'sin respuesta') . '): reintentá con "Autorizar ARCA".';
+        }
+
+        return $this->popupOrRedirect($this->salesRoute('ventas', $companyId), $message);
+    }
+
+    /** Motivo por el que no se puede emitir NC fiscal sobre la venta, o null. */
+    private function creditNoteBlockReason(array $sale, ?array $sourceDocument, array $settings): ?string
+    {
+        if ((new ArcaService())->resolveService($sourceDocument ?? [], $settings) !== null && empty($sale['cae'])) {
+            return 'El comprobante ' . $sale['sale_number'] . ' todavía no fue autorizado en ARCA: anulalo (Cancelar) en lugar de emitir una nota de crédito.';
+        }
+        return null;
     }
 
     private function storeReturnLocked(string $id)
@@ -2192,40 +2236,114 @@ class SalesController extends BaseController
             return $context;
         }
 
-        $sale = $this->ownedSale($context['company']['id'], $id);
+        $companyId = $context['company']['id'];
+        $userId = $this->currentUser()['id'];
+        $sale = $this->ownedSale($companyId, $id);
         if (!$sale || !in_array($sale['status'], ['confirmed', 'returned_partial'], true)) {
-            return redirect()->to($this->salesRoute('ventas', $context['company']['id']))->with('error', 'La venta no admite devoluciones.');
+            return redirect()->to($this->salesRoute('ventas', $companyId))->with('error', 'La venta no admite notas de crédito.');
         }
 
+        $input = SalesCreditNoteService::normalizeInput((array) $this->request->getPost());
+        $sourceDocument = !empty($sale['document_type_id']) ? (new SalesDocumentTypeModel())->find($sale['document_type_id']) : null;
+        $fiscal = in_array($sourceDocument['category'] ?? '', ['invoice', 'ticket'], true);
+        $settings = $this->salesSettings($companyId);
+        $creditNoteDocument = null;
+        if ($fiscal) {
+            if ($blocked = $this->creditNoteBlockReason($sale, $sourceDocument, $settings)) {
+                return redirect()->back()->withInput()->with('error', $blocked);
+            }
+            $code = SalesCreditNoteService::creditNoteTypeFor($sourceDocument, $sale, $settings);
+            $creditNoteDocument = (new SalesDocumentTypeModel())->where('company_id', $companyId)->where('code', $code)->where('active', 1)->first();
+            if (!$creditNoteDocument) {
+                return redirect()->back()->withInput()->with('error', 'Activá el comprobante ' . str_replace('_', ' ', $code) . ' en Ventas > Comprobantes para emitir la nota de crédito.');
+            }
+        }
+
+        $restock = $input['mode'] === 'return';
         $warehouseId = trim((string) $this->request->getPost('warehouse_id')) ?: ($sale['warehouse_id'] ?: null);
-        if (!$warehouseId || !$this->ownedWarehouse($context['company']['id'], $warehouseId)) {
+        if ($restock && (!$warehouseId || !$this->ownedWarehouse($companyId, $warehouseId))) {
             return redirect()->back()->withInput()->with('error', 'Debes seleccionar un deposito valido para reingresar stock.');
         }
 
         $items = $this->parseReturnItems($id);
         if ($items === []) {
-            return redirect()->back()->withInput()->with('error', 'Debes indicar al menos una cantidad a devolver.');
+            return redirect()->back()->withInput()->with('error', 'Debes indicar al menos una cantidad a acreditar.');
         }
 
-        $returnNumber = $this->nextSequenceNumber($context['company']['id'], 'NC', 'NC', $sale['branch_id'] ?? null);
-        $db = db_connect();
+        $paidBefore = \App\Libraries\PaymentIntegrityService::paid($this->salePayments($id));
+        $settlement = SalesCreditNoteService::resolveSettlement($sale, $paidBefore, $input['settlement']);
+        $reason = trim((string) $this->request->getPost('reason'));
 
+        // NC fiscal: comprobante propio, vinculado a la factura y sin saldo a cobrar.
+        $creditNoteId = null;
+        $returnNumber = null;
+        if ($creditNoteDocument) {
+            $lines = SalesCreditNoteService::buildLines($sale, $this->saleItems($id), array_column($items, 'quantity', 'sale_item_id'));
+            $returnNumber = $this->nextSequenceNumber($companyId, $creditNoteDocument['sequence_key'], $creditNoteDocument['default_prefix'] ?: 'NC', $sale['branch_id'] ?? null);
+            $creditNoteId = (new SaleModel())->insert([
+                'company_id' => $companyId,
+                'branch_id' => $sale['branch_id'] ?? null,
+                'customer_id' => $sale['customer_id'] ?: null,
+                'warehouse_id' => $restock ? $warehouseId : ($sale['warehouse_id'] ?: null),
+                'document_type_id' => $creditNoteDocument['id'],
+                'point_of_sale_id' => $sale['point_of_sale_id'] ?? null,
+                'sales_agent_id' => $sale['sales_agent_id'] ?? null,
+                'sales_zone_id' => $sale['sales_zone_id'] ?? null,
+                'sales_condition_id' => $sale['sales_condition_id'] ?? null,
+                'source_sale_id' => $id,
+                'sale_number' => $returnNumber,
+                'document_code' => $creditNoteDocument['code'],
+                'issue_date' => date('Y-m-d H:i:s'),
+                'due_date' => date('Y-m-d H:i:s'),
+                'status' => 'confirmed',
+                'reservation_status' => 'none',
+                'payment_status' => 'paid',
+                'currency_code' => $sale['currency_code'] ?? 'ARS',
+                'fiscal_profile' => $sale['fiscal_profile'] ?? null,
+                'customer_name_snapshot' => $sale['customer_name_snapshot'] ?? null,
+                'customer_document_snapshot' => $sale['customer_document_snapshot'] ?? null,
+                'customer_tax_profile' => $sale['customer_tax_profile'] ?? null,
+                'price_list_name' => $sale['price_list_name'] ?? null,
+                'price_list_id' => $sale['price_list_id'] ?? null,
+                'pos_mode' => 0,
+                'subtotal' => $lines['subtotal'],
+                'item_discount_total' => 0,
+                'global_discount_total' => 0,
+                'tax_total' => $lines['tax_total'],
+                'margin_total' => 0,
+                'total' => $lines['total'],
+                'paid_total' => 0,
+                'notes' => SalesCreditNoteService::MODES[$input['mode']] . ' sobre ' . ($sourceDocument['name'] ?? 'comprobante') . ' ' . $sale['sale_number'] . ($reason !== '' ? '. Motivo: ' . $reason : ''),
+                'created_by' => $userId,
+                'confirmed_by' => $userId,
+                'confirmed_at' => date('Y-m-d H:i:s'),
+            ], true);
+            if (!$creditNoteId) {
+                throw new \RuntimeException('No se pudo generar la nota de crédito.');
+            }
+            $this->persistSaleChildren($creditNoteId, $lines['items'], []);
+        }
+        $returnNumber ??= $this->nextSequenceNumber($companyId, 'NC', 'NC', $sale['branch_id'] ?? null);
 
         $returnTotal = 0.0;
         $returnId = (new SaleReturnModel())->insert([
             'sale_id' => $id,
-            'warehouse_id' => $warehouseId,
+            'warehouse_id' => $restock ? $warehouseId : null,
             'return_number' => $returnNumber,
             'status' => 'confirmed',
             'credit_note_number' => $returnNumber,
+            'credit_note_sale_id' => $creditNoteId,
+            'mode' => $input['mode'],
+            'settlement' => $settlement,
+            'refund_method' => $settlement === 'refund' ? $input['refund_method'] : null,
             'total' => 0,
-            'reason' => trim((string) $this->request->getPost('reason')),
-            'created_by' => $this->currentUser()['id'],
+            'reason' => $reason,
+            'created_by' => $userId,
         ], true);
 
-          foreach ($items as $item) {
-              $lineTotal = (float) $item['unit_price'] * (float) $item['quantity'];
-              $returnTotal += $lineTotal;
+        foreach ($items as $item) {
+            $lineTotal = (float) $item['unit_price'] * (float) $item['quantity'];
+            $returnTotal += $lineTotal;
             (new SaleReturnItemModel())->insert([
                 'sale_return_id' => $returnId,
                 'sale_item_id' => $item['sale_item_id'],
@@ -2235,53 +2353,74 @@ class SalesController extends BaseController
                 'line_total' => $lineTotal,
                 'reason' => $item['reason'],
             ]);
-              (new SaleItemModel())->update($item['sale_item_id'], [
-                  'returned_quantity' => (float) $item['already_returned'] + (float) $item['quantity'],
-              ]);
-          }
+            (new SaleItemModel())->update($item['sale_item_id'], [
+                'returned_quantity' => (float) $item['already_returned'] + (float) $item['quantity'],
+            ]);
+        }
 
-          foreach ($this->aggregateStockRows($this->expandSaleItemsToStockRows($items)) as $row) {
-              $notes = 'Devolucion asociada a venta';
-              if (($row['source_product_type'] ?? 'simple') === 'kit') {
-                  $notes .= ': componente de kit ' . ($row['source_product_name'] ?? '');
-              }
+        if ($restock) {
+            foreach ($this->aggregateStockRows($this->expandSaleItemsToStockRows($items)) as $row) {
+                $notes = 'Devolucion asociada a venta';
+                if (($row['source_product_type'] ?? 'simple') === 'kit') {
+                    $notes .= ': componente de kit ' . ($row['source_product_name'] ?? '');
+                }
 
-              $this->applyStockDelta($context['company']['id'], (string) $row['product_id'], $warehouseId, (float) $row['quantity']);
-              $this->registerInventoryMovement([
-                  'company_id' => $context['company']['id'],
-                  'product_id' => (string) $row['product_id'],
-                  'movement_type' => 'ingreso',
-                  'quantity' => (float) $row['quantity'],
-                  'unit_cost' => (float) ($row['unit_cost'] ?? 0),
-                  'total_cost' => ((float) ($row['unit_cost'] ?? 0)) * ((float) $row['quantity']),
-                  'source_warehouse_id' => null,
-                  'destination_warehouse_id' => $warehouseId,
-                  'performed_by' => $this->currentUser()['id'],
-                  'occurred_at' => date('Y-m-d H:i:s'),
-                  'reason' => 'DEVOLUCION VENTA',
-                  'source_document' => $sale['sale_number'],
-                  'notes' => $notes,
-              ]);
-          }
+                $this->applyStockDelta($companyId, (string) $row['product_id'], $warehouseId, (float) $row['quantity']);
+                $this->registerInventoryMovement([
+                    'company_id' => $companyId,
+                    'product_id' => (string) $row['product_id'],
+                    'movement_type' => 'ingreso',
+                    'quantity' => (float) $row['quantity'],
+                    'unit_cost' => (float) ($row['unit_cost'] ?? 0),
+                    'total_cost' => ((float) ($row['unit_cost'] ?? 0)) * ((float) $row['quantity']),
+                    'source_warehouse_id' => null,
+                    'destination_warehouse_id' => $warehouseId,
+                    'performed_by' => $userId,
+                    'occurred_at' => date('Y-m-d H:i:s'),
+                    'reason' => 'DEVOLUCION VENTA',
+                    'source_document' => $sale['sale_number'],
+                    'notes' => $notes . ' (' . $returnNumber . ')',
+                ]);
+            }
+        }
 
-        (new SaleReturnModel())->update($returnId, ['total' => $returnTotal]);
+        (new SaleReturnModel())->update($returnId, ['total' => round($returnTotal, 2)]);
         $this->syncSaleReturnStatus($id);
 
-
-        if (!$db->transStatus()) {
-            return redirect()->to($this->salesRoute('ventas', $context['company']['id']))->with('error', 'No se pudo registrar la devolucion.');
+        if (!db_connect()->transStatus()) {
+            throw new \RuntimeException('No se pudo registrar la nota de crédito.');
         }
 
         $this->refreshSalePaymentStatus($id);
         $this->syncReceivableForSale($id);
-        $this->syncSaleCommission($context['company']['id'], $id);
-        $returnAccounting = (new AccountingService())->syncSaleReturn($context['company']['id'], (string) $returnId, $this->currentUser()['id']);
-        if (empty($returnAccounting['ok'])) throw new \RuntimeException($returnAccounting['error'] ?? 'No se pudo contabilizar la devolucion.');
-        (new \App\Libraries\SalesCollectionService())->creditSaleReturn($context['company']['id'], $id, (string) $returnId, $this->currentUser()['id']);
-        $this->logAudit($context['company']['id'], 'sales', 'sale_return', $returnId, 'create', null, (new SaleReturnModel())->find($returnId));
-        $this->logDocumentEvent($context['company']['id'], 'sales', 'sale_return', $returnId, 'registered', ['sale_id' => $id]);
+        $this->syncSaleCommission($companyId, $id);
+        $returnAccounting = (new AccountingService())->syncSaleReturn($companyId, (string) $returnId, $userId);
+        if (empty($returnAccounting['ok'])) throw new \RuntimeException($returnAccounting['error'] ?? 'No se pudo contabilizar la nota de crédito.');
 
-        return $this->popupOrRedirect($this->salesRoute('ventas', $context['company']['id']), 'Devolucion registrada correctamente.');
+        $collections = new \App\Libraries\SalesCollectionService(null, new CashService($this->roleSlug() === 'vendedor' ? (string) $userId : null));
+        $refunded = 0.0;
+        if ($settlement === 'credit') {
+            $collections->creditSaleReturn($companyId, $id, (string) $returnId, $userId);
+        } elseif ($settlement === 'refund') {
+            $refunded = $collections->refundSaleReturn($companyId, $id, (string) $returnId, $input['refund_method'], $userId);
+        }
+
+        $this->logAudit($companyId, 'sales', 'sale_return', $returnId, 'create', null, (new SaleReturnModel())->find($returnId));
+        $this->logDocumentEvent($companyId, 'sales', 'sale_return', $returnId, 'registered', ['sale_id' => $id, 'credit_note_sale_id' => $creditNoteId]);
+        if ($creditNoteId) {
+            $this->logDocumentEvent($companyId, 'sales', 'sale', $creditNoteId, 'credit_note_issued', ['source_sale_id' => $id, 'mode' => $input['mode']]);
+        }
+
+        $message = 'Nota de crédito ' . $returnNumber . ' emitida por $' . number_format($returnTotal, 2, ',', '.') . '.';
+        if ($restock) $message .= ' Stock reingresado.';
+        if ($refunded > 0) $message .= ' Reintegro registrado en caja: $' . number_format($refunded, 2, ',', '.') . '.';
+        if ($settlement === 'credit') $message .= ' El excedente cobrado quedó como saldo a favor del cliente.';
+
+        return [
+            'message' => $message,
+            'credit_note_id' => $creditNoteId,
+            'authorize' => $creditNoteId !== null && !empty($sale['cae']) && (int) ($settings['arca_auto_authorize'] ?? 0) === 1,
+        ];
     }
 
     public function ticket(string $id)
@@ -4318,7 +4457,8 @@ class SalesController extends BaseController
         $model = new SalesReceivableModel();
         $receivable = $model->where('sale_id', $saleId)->first();
         $documentType = !empty($sale['document_type_id']) ? (new SalesDocumentTypeModel())->find($sale['document_type_id']) : null;
-        if ((int) ($documentType['impacts_receivable'] ?? 0) !== 1) {
+        // La NC no genera deuda propia: su importe se descuenta de la factura de origen.
+        if ((int) ($documentType['impacts_receivable'] ?? 0) !== 1 || ($documentType['category'] ?? '') === 'credit_note') {
             if ($receivable) {
                 $model->delete($receivable['id']);
             }
@@ -4520,6 +4660,9 @@ class SalesController extends BaseController
             }
 
             $category = (string) ($documentType['category'] ?? 'invoice');
+            if ($category === 'credit_note') {
+                return 'Las notas de crédito se emiten desde la factura de origen (botón Nota de crédito): así se descuenta la factura, se ajusta el stock y se informa a ARCA.';
+            }
             (new \App\Libraries\DeliveryNoteInvoicingService())->validateConfirmation($companyId, $sale, $items);
             if ($category === 'delivery_note') {
                 [$sale, $items] = (new \App\Libraries\DeliveryNotePricing())->refresh($companyId, $sale, $items);
@@ -4935,6 +5078,7 @@ class SalesController extends BaseController
             $update['cae'] = $result['cae'];
             $update['cae_due_date'] = $result['cae_due_date'] ?? null;
             $update['arca_authorized_at'] = $result['authorized_at'] ?? date('Y-m-d H:i:s');
+            $update += ArcaService::voucherColumns($result);
         }
 
         (new SaleModel())->update($sale['id'], $update);

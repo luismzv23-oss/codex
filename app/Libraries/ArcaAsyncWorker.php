@@ -96,6 +96,7 @@ class ArcaAsyncWorker
                 'arca_operation_mode'=>'automatic', 'arca_result_code'=>$result['result_code'] ?? null,
                 'arca_result_message'=>$result['message'] ?? null, 'arca_last_checked_at'=>date('Y-m-d H:i:s'), 'arca_request_id'=>$eventId];
             if (!empty($result['cae'])) $changes += ['cae'=>$result['cae'], 'cae_due_date'=>$result['cae_due_date'] ?? null, 'arca_authorized_at'=>$result['authorized_at'] ?? date('Y-m-d H:i:s')];
+            $changes += ArcaService::voucherColumns($result);
             // A concurrent fiscal consultation may already have recovered the CAE.
             if (!empty($current['cae'])) return ['ok'=>true, 'sale_id'=>$saleId, 'cae'=>$current['cae']];
             $this->save($companyId, $saleId, $changes);

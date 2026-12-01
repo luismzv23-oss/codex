@@ -108,5 +108,36 @@
         }
     });
 
+    // Gráficos por producto: se construyen al abrir "¿Por qué?".
+    root.addEventListener('toggle', (e) => {
+        const details = e.target;
+        if (!details.open || !details.matches('.repl-why') || details.dataset.chartsReady || !window.CodexCharts) return;
+        details.dataset.chartsReady = '1';
+        const info = JSON.parse(details.dataset.replChart);
+        const past = info.series.length;
+        const labels = info.series.map((_, i) => (i === past - 1 ? 'Últ.' : '-' + (past - 1 - i))).concat(['+1', '+2', '+3', '+4']);
+        window.CodexCharts.create(details.querySelector('[data-role=demand]'), {
+            type: 'bar', format: 'number',
+            data: { labels, datasets: [
+                { label: 'Vendido', color: 'violet', data: info.series.concat([null, null, null, null]) },
+                { type: 'line', label: 'Pronóstico (' + info.method + ')', color: 'orange', borderDash: [6, 4], tension: 0,
+                    data: info.series.map((_, i) => (i === past - 1 ? info.forecast : null)).concat([info.forecast, info.forecast, info.forecast, info.forecast]) },
+            ] },
+            options: { scales: { x: { title: { display: true, text: 'Semanas' } } } },
+        });
+        const p = info.projection;
+        const flat = (v) => p.days.map(() => v);
+        window.CodexCharts.create(details.querySelector('[data-role=stock]'), {
+            type: 'line', format: 'number',
+            data: { labels: p.days.map((d) => (d === p.arrival_day ? 'Llega ' + d : String(d))), datasets: [
+                { label: 'Comprando ' + info.qty + ' u hoy', color: 'green', data: p.with, stepped: false, fill: true },
+                { label: 'Sin comprar', color: 'red', data: p.without, borderDash: [5, 4] },
+                { label: 'Punto de pedido', color: 'gray', data: flat(p.reorder_point), borderWidth: 1.5, borderDash: [2, 3], backgroundColor: 'transparent' },
+                { label: 'Stock de seguridad', color: 'amber', data: flat(p.safety_stock), borderWidth: 1.5, borderDash: [2, 3], backgroundColor: 'transparent' },
+            ] },
+            options: { scales: { x: { ticks: { maxTicksLimit: 8 } } }, plugins: { legend: { labels: { font: { size: 10 } } } } },
+        });
+    }, true);
+
     recalc();
 })();

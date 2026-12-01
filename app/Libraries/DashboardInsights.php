@@ -42,6 +42,18 @@ class DashboardInsights
         return ['from' => $from, 'to' => $to, 'days' => $days, 'company_id' => $company ?: null, 'currency' => $currency];
     }
 
+    /** Serie diaria [from, endExclusive) con los días sin ventas en cero. $map: ['Y-m-d' => importe]. */
+    public static function dailySeries(string $from, string $endExclusive, array $map): array
+    {
+        $series = [];
+        for ($day = new DateTimeImmutable($from); $day->format('Y-m-d') < $endExclusive; $day = $day->modify('+1 day')) {
+            $key = $day->format('Y-m-d');
+            $series[] = ['date' => $key, 'label' => $day->format('d/m'), 'amount' => (float) ($map[$key] ?? 0)];
+        }
+
+        return $series;
+    }
+
     public function load(array $f, bool $superadmin): array
     {
         $db = $this->db;
@@ -60,12 +72,11 @@ class DashboardInsights
         $previousFrom = (new DateTimeImmutable($f['from']))->modify('-' . $f['days'] . ' days')->format('Y-m-d');
         $previous = (float) ($sales()->select('SUM(s.total) AS amount', false)->where('s.issue_date >=', $previousFrom)->where('s.issue_date <', $f['from'])->get()->getRowArray()['amount'] ?? 0);
         $daily = $period()->select('DATE(s.issue_date) AS day, SUM(s.total) AS amount', false)->groupBy('DATE(s.issue_date)', false)->orderBy('day')->get()->getResultArray();
-        $map = array_column($daily, 'amount', 'day');
-        $trend = [];
-        for ($day = new DateTimeImmutable($f['from']); $day->format('Y-m-d') < $end; $day = $day->modify('+1 day')) {
-            $key = $day->format('Y-m-d');
-            $trend[] = ['date' => $key, 'label' => $day->format('d/m'), 'amount' => (float) ($map[$key] ?? 0)];
-        }
+        $trend = self::dailySeries($f['from'], $end, array_column($daily, 'amount', 'day'));
+        // Período anterior de igual duración, alineado día a día con el actual (para comparar en el gráfico).
+        $previousDaily = $sales()->select('DATE(s.issue_date) AS day, SUM(s.total) AS amount', false)->where('s.issue_date >=', $previousFrom)->where('s.issue_date <', $f['from'])
+            ->groupBy('DATE(s.issue_date)', false)->get()->getResultArray();
+        $previousTrend = self::dailySeries($previousFrom, $f['from'], array_column($previousDaily, 'amount', 'day'));
         $receivables = static fn() => $scope($db->table('sales_receivables r'), 'r.company_id')
             ->join('sales s', 's.id = r.sale_id AND s.company_id = r.company_id')
             ->whereIn('r.status', ['pending', 'partial'])->where('s.currency_code', $f['currency']);
@@ -94,6 +105,6 @@ class DashboardInsights
         $recent = $period()->join('companies c', 'c.id=s.company_id')
             ->select('s.sale_number,s.issue_date,s.total,s.status,s.arca_status,c.name AS company')
             ->orderBy('s.issue_date', 'DESC')->limit(8)->get()->getResultArray();
-        return compact('summary', 'previous', 'trend', 'balance', 'overdue', 'critical', 'fiscal', 'ranking', 'recent') + ['updated' => date('H:i:s'), 'previousFrom' => $previousFrom];
+        return compact('summary', 'previous', 'trend', 'previousTrend', 'balance', 'overdue', 'critical', 'fiscal', 'ranking', 'recent') + ['updated' => date('H:i:s'), 'previousFrom' => $previousFrom];
     }
 }

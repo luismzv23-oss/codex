@@ -135,6 +135,15 @@ class WsmtxcaClient
             $req['arraySubtotalesIVA'] = ['subtotalIVA' => $subtotals];
         }
 
+        // Comprobantes asociados (obligatorio para NC/ND)
+        if (! empty($data['cbtes_asoc'])) {
+            $req['arrayComprobantesAsociados'] = ['comprobanteAsociado' => array_map(static fn(array $a): array => [
+                'codigoTipoComprobante' => (int) $a['Tipo'],
+                'numeroPuntoVenta'      => (int) $a['PtoVta'],
+                'numeroComprobante'     => (int) $a['Nro'],
+            ], $data['cbtes_asoc'])];
+        }
+
         // Service dates
         $concepto = (int) ($data['concepto'] ?? 1);
         if ($concepto >= 2) {

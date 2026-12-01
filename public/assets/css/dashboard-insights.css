@@ -39,3 +39,7 @@
 
 /* Link-styled buttons keep Bootstrap button colors (the generic link rule above inherits the text color). */
 .insight-shell a.btn{color:var(--bs-btn-color)}.insight-shell a.btn:hover,.insight-shell .insight-panel a.btn:hover{color:var(--bs-btn-hover-color);text-decoration:none}.insight-shell a.btn:active{color:var(--bs-btn-active-color)}
+
+/* Gráficos Chart.js (public/assets/js/codex-charts.js + helper chart_canvas) */
+.codex-chart{position:relative;width:100%;min-width:0}.codex-chart canvas{display:block}
+.codex-chart-sm{max-width:340px;margin:0 auto}

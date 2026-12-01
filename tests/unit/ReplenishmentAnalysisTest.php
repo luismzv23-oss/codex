@@ -124,6 +124,28 @@ final class ReplenishmentAnalysisTest extends CIUnitTestCase
         $this->assertSame('alta', $p['priority']);
     }
 
+    public function testStockProjectionShowsStockoutAndArrival(): void
+    {
+        $p = R::stockProjection(['lead_time' => 5, 'daily_demand' => 2, 'available' => 6, 'on_order' => 4, 'suggested_qty' => 20,
+            'reorder_point' => 12, 'safety_stock' => 2], 7);
+        $this->assertCount(27, $p['days']); // 5 + 7 + 14 días + el día 0
+        $this->assertSame(6.0, $p['without'][0]);
+        $this->assertSame(0.0, $p['without'][4]);   // 6 - 8 → quiebre (no baja de cero)
+        $this->assertSame(3, $p['stockout_day']);   // 6 - 6 = 0 el día 3
+        $this->assertSame(0.0, $p['without'][5]);   // día 5: 6 - 10 + 4 en camino = 0
+        $this->assertSame(20.0, $p['with'][5]);     // + 20 comprados hoy
+        $this->assertSame(5, $p['arrival_day']);
+    }
+
+    public function testStockProjectionWithoutDemandIsFlat(): void
+    {
+        $p = R::stockProjection(['lead_time' => 3, 'daily_demand' => 0, 'available' => 8, 'on_order' => 0, 'suggested_qty' => 2,
+            'reorder_point' => 10, 'safety_stock' => 10], 7);
+        $this->assertNull($p['stockout_day']);
+        $this->assertSame(8.0, $p['without'][10]);
+        $this->assertSame(10.0, $p['with'][10]);
+    }
+
     public function testSummaryAggregatesBySupplier(): void
     {
         $base = ['status' => 'reponer', 'priority' => 'critica', 'estimated_cost' => 100.0, 'tax_rate' => 21.0, 'sales_at_risk' => 0.0, 'stock_value' => 0.0,
@@ -132,7 +154,8 @@ final class ReplenishmentAnalysisTest extends CIUnitTestCase
         $this->assertSame(3, $summary['to_reorder']);
         $this->assertSame(2, $summary['critical']);
         $this->assertSame(1, $summary['without_supplier']);
-        $this->assertSame(['name' => 'Proveedor 1', 'lines' => 2, 'amount' => 200.0, 'critical' => 1], $summary['suppliers']['s1']);
+        $this->assertSame(['name' => 'Proveedor 1', 'lines' => 2, 'amount' => 200.0, 'critical' => 1,
+            'by_priority' => ['critica' => 100.0, 'alta' => 0.0, 'media' => 100.0]], $summary['suppliers']['s1']);
         $this->assertEqualsWithDelta(363.0, $summary['investment_with_tax'], 0.001);
     }
 }

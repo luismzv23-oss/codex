@@ -90,10 +90,21 @@ $spark = static function (array $series): string {
     </section>
     <section class="insight-panel">
         <span class="insight-overline">COMPRA SUGERIDA POR PROVEEDOR</span><h2>Agrupación de pedidos</h2>
-        <?php $suppliersSummary = $summary['suppliers'] ?? []; $maxSupplier = max(array_merge([1], array_column($suppliersSummary, 'amount'))); ?>
-        <?php foreach (array_slice($suppliersSummary, 0, 8, true) as $supplier): ?>
-            <div class="insight-rank"><div><span><?= esc($supplier['name']) ?> <small><?= $fmt($supplier['lines']) ?> ítems<?= $supplier['critical'] ? ' · ' . $fmt($supplier['critical']) . ' críticos' : '' ?></small></span><strong><?= $money($supplier['amount']) ?></strong></div><div class="insight-bar"><span style="width:<?= round($supplier['amount'] / $maxSupplier * 100, 1) ?>%"></span></div></div>
-        <?php endforeach; ?>
+        <?php $suppliersSummary = $summary['suppliers'] ?? []; $topSuppliers = array_slice($suppliersSummary, 0, 8, true); ?>
+        <?php if ($topSuppliers): ?>
+            <p class="text-secondary small mb-2">Inversión sugerida por proveedor, según prioridad de la compra.</p>
+            <?= chart_canvas([
+                'type' => 'bar', 'format' => 'money',
+                'data' => [
+                    'labels' => array_values(array_map(static fn(array $s): string => $s['name'] . ' (' . $s['lines'] . ')', $topSuppliers)),
+                    'datasets' => array_map(static fn(string $key, string $label, string $color): array => [
+                        'label' => $label, 'color' => $color,
+                        'data' => array_values(array_map(static fn(array $s): float => (float) ($s['by_priority'][$key] ?? ($key === 'media' ? $s['amount'] : 0)), $topSuppliers)),
+                    ], ['critica', 'alta', 'media'], ['Crítica', 'Alta', 'Media'], ['red', 'orange', 'gray']),
+                ],
+                'options' => ['indexAxis' => 'y', 'scales' => ['x' => ['stacked' => true], 'y' => ['stacked' => true]]],
+            ], 'Inversión sugerida por proveedor y prioridad', 60 + 34 * count($topSuppliers)) ?>
+        <?php endif; ?>
         <?php if (($summary['without_supplier'] ?? 0) > 0): ?>
             <div class="insight-notice mt-3"><i class="bi bi-person-x me-1"></i><?= $fmt($summary['without_supplier']) ?> productos a reponer no tienen proveedor: elegilo en la tabla antes de generar las órdenes, o cargá el proveedor habitual en la ficha del producto.</div>
         <?php endif; ?>
@@ -102,6 +113,58 @@ $spark = static function (array $series): string {
             <h3 class="repl-subtitle">Órdenes generadas desde este análisis</h3>
             <ul class="list-unstyled small mb-0"><?php foreach ($run['orders'] as $order): ?><li><i class="bi bi-file-earmark-text me-1"></i><?= esc($order['order_number']) ?> · <?= $fmt($order['lines']) ?> líneas · <?= $money($order['total']) ?></li><?php endforeach; ?></ul>
         <?php endif; ?>
+    </section>
+</div>
+
+<?php
+$urgent = array_values(array_filter($reorderRows, static fn(array $r): bool => in_array($r['priority'], ['critica', 'alta'], true) && $r['coverage_days'] !== null));
+usort($urgent, static fn(array $a, array $b): int => ($a['coverage_days'] - $a['lead_time']) <=> ($b['coverage_days'] - $b['lead_time']));
+$urgent = array_slice($urgent, 0, 15);
+$matrix = [];
+foreach ($rows as $r) {
+    if ($r['window_demand'] > 0 || $r['on_hand'] > 0) {
+        $matrix[$r['abc'] ?? 'C'][$r['xyz']] = ($matrix[$r['abc'] ?? 'C'][$r['xyz']] ?? 0) + 1;
+    }
+}
+$matrixMax = max(array_merge([1], ...array_map('array_values', array_values($matrix) ?: [[]])));
+$matrixHints = ['AX' => 'Pedidos programados', 'AZ' => 'Subir nivel de servicio', 'CZ' => 'Comprar bajo pedido', 'CX' => 'Lotes grandes, baja frecuencia'];
+?>
+<div class="insight-analysis-grid">
+    <section class="insight-panel">
+        <span class="insight-overline">RIESGO DE QUIEBRE</span><h2>Cobertura vs. plazo de entrega</h2>
+        <p class="text-secondary small">Días que cubre el stock disponible (rojo si se termina antes de que llegue una compra) frente a lo que tarda el proveedor. Productos críticos y de prioridad alta.</p>
+        <?php if ($urgent): ?>
+            <?= chart_canvas([
+                'type' => 'bar', 'format' => 'days',
+                'data' => [
+                    'labels' => array_map(static fn(array $r): string => mb_strimwidth($r['name'], 0, 34, '…'), $urgent),
+                    'datasets' => [
+                        ['label' => 'Cobertura', 'colors' => array_map(static fn(array $r): string => $r['coverage_days'] < $r['lead_time'] ? 'red' : 'amber', $urgent), 'data' => array_map(static fn(array $r): float => (float) $r['coverage_days'], $urgent)],
+                        ['label' => 'Plazo de entrega', 'color' => 'gray', 'data' => array_map(static fn(array $r): float => (float) $r['lead_time'], $urgent)],
+                    ],
+                ],
+                'options' => ['indexAxis' => 'y'],
+            ], 'Cobertura en días frente al plazo de entrega de los productos más urgentes', 70 + 30 * count($urgent)) ?>
+        <?php else: ?><div class="insight-empty"><i class="bi bi-shield-check"></i><span>No hay productos críticos ni de prioridad alta.</span></div><?php endif; ?>
+    </section>
+    <section class="insight-panel">
+        <span class="insight-overline">CLASIFICACIÓN</span><h2>ABC × XYZ</h2>
+        <p class="text-secondary small">ABC: peso en el consumo valorizado. XYZ: regularidad de la demanda. Productos con ventas o stock.</p>
+        <?= chart_canvas([
+            'type' => 'doughnut', 'format' => 'number',
+            'data' => ['labels' => ['Clase A', 'Clase B', 'Clase C'], 'datasets' => [['colors' => ['violet', 'blue', 'gray'], 'data' => [(int) $summary['abc']['A'], (int) $summary['abc']['B'], (int) $summary['abc']['C']]]]],
+        ], 'Productos por clase ABC', 150, 'codex-chart-sm') ?>
+        <table class="repl-matrix mt-3" aria-label="Matriz ABC por XYZ: cantidad de productos">
+            <thead><tr><th></th><th title="Demanda estable">X</th><th title="Demanda variable">Y</th><th title="Demanda irregular">Z</th></tr></thead>
+            <tbody>
+            <?php foreach (['A', 'B', 'C'] as $abc): ?>
+                <tr><th><?= $abc ?></th>
+                <?php foreach (['X', 'Y', 'Z'] as $xyz): $n = $matrix[$abc][$xyz] ?? 0; $alpha = $n ? 0.12 + 0.6 * $n / $matrixMax : 0; ?>
+                    <td style="background:rgba(99,84,219,<?= round($alpha, 2) ?>);<?= $alpha > 0.45 ? 'color:#fff' : '' ?>" title="<?= esc($matrixHints[$abc . $xyz] ?? '', 'attr') ?>"><strong><?= $fmt($n) ?></strong><?php if (isset($matrixHints[$abc . $xyz])): ?><small><?= esc($matrixHints[$abc . $xyz]) ?></small><?php endif; ?></td>
+                <?php endforeach; ?></tr>
+            <?php endforeach; ?>
+            </tbody>
+        </table>
     </section>
 </div>
 
@@ -135,7 +198,14 @@ $spark = static function (array $series): string {
                     <td><input type="checkbox" class="form-check-input repl-check" name="selected[]" value="<?= $pid ?>" aria-label="Incluir <?= esc($r['name'], 'attr') ?>" <?= $r['priority'] !== 'media' && $r['supplier_id'] ? 'checked' : '' ?>></td>
                     <td class="repl-product">
                         <strong><?= esc($r['name']) ?></strong><small><?= esc($r['sku'] ?: 'Sin SKU') ?><?= $r['category'] ? ' · ' . esc($r['category']) : '' ?></small>
-                        <details><summary>¿Por qué?</summary><ul><?php foreach ($r['reasons'] as $reason): ?><li><?= esc($reason) ?></li><?php endforeach; ?></ul></details>
+                        <details class="repl-why" data-repl-chart="<?= esc(json_encode([
+                            'series' => $r['series'], 'forecast' => (float) $r['weekly_forecast'], 'method' => $methodLabels[$r['forecast_method']] ?? $r['forecast_method'],
+                            'projection' => \App\Libraries\ReplenishmentAnalysisService::stockProjection($r, (int) ($run['params']['review_days'] ?? 7)),
+                            'qty' => (float) $r['suggested_qty'],
+                        ]), 'attr') ?>"><summary>¿Por qué?</summary><ul><?php foreach ($r['reasons'] as $reason): ?><li><?= esc($reason) ?></li><?php endforeach; ?></ul>
+                            <div class="repl-why-charts"><div><small>Demanda semanal: real y pronóstico</small><div class="codex-chart" style="height:150px"><canvas role="img" aria-label="Demanda semanal real y pronosticada de <?= esc($r['name'], 'attr') ?>" data-role="demand"></canvas></div></div>
+                            <div><small>Stock proyectado (días)</small><div class="codex-chart" style="height:150px"><canvas role="img" aria-label="Stock proyectado de <?= esc($r['name'], 'attr') ?> con y sin la compra sugerida" data-role="stock"></canvas></div></div></div>
+                        </details>
                     </td>
                     <td><span class="repl-class repl-abc-<?= esc($r['abc']) ?>"><?= esc($r['abc']) ?></span><span class="repl-class repl-xyz"><?= esc($r['xyz']) ?></span></td>
                     <td class="text-end <?= $r['available'] <= 0 ? 'insight-danger' : '' ?>"><?= $qty($r['available']) ?><?php if ($r['reserved'] > 0): ?><small><?= $qty($r['reserved']) ?> reserv.</small><?php endif; ?></td>
@@ -198,6 +268,20 @@ $spark = static function (array $series): string {
 <div class="insight-analysis-grid mt-4">
     <section class="insight-panel">
         <span class="insight-overline">HISTORIAL</span><h2>Análisis anteriores</h2>
+        <?php $timeline = array_reverse($history); if (count($timeline) >= 2): ?>
+            <p class="text-secondary small mb-2">Evolución entre análisis: si la gestión mejora, bajan los críticos y el capital inmovilizado.</p>
+            <?= chart_canvas([
+                'type' => 'line', 'format' => 'money',
+                'data' => [
+                    'labels' => array_map(static fn(array $h): string => date('d/m H:i', strtotime($h['created_at'])), $timeline),
+                    'datasets' => [
+                        ['label' => 'Inversión sugerida', 'color' => 'violet', 'data' => array_map(static fn(array $h): float => (float) ($h['summary']['investment'] ?? 0), $timeline)],
+                        ['label' => 'Inmovilizado', 'color' => 'blue', 'data' => array_map(static fn(array $h): float => (float) ($h['summary']['immobile_value'] ?? 0), $timeline)],
+                        ['label' => 'Críticos', 'color' => 'red', 'axis' => 'y1', 'format' => 'number', 'pointRadius' => 3, 'data' => array_map(static fn(array $h): int => (int) ($h['summary']['critical'] ?? 0), $timeline)],
+                    ],
+                ],
+            ], 'Evolución de inversión sugerida, capital inmovilizado y productos críticos entre análisis', 200) ?>
+        <?php endif; ?>
         <div class="insight-table-scroll">
             <table>
                 <thead><tr><th>Fecha</th><th>Usuario</th><th class="text-end">A reponer</th><th class="text-end">Inversión</th><th class="text-end">Órdenes</th><th></th></tr></thead>

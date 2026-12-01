@@ -6,10 +6,6 @@ $count = (int) $insights['summary']['documents'];
 $change = $insights['previous'] > 0 ? ($amount / $insights['previous'] - 1) * 100 : null;
 $critical = count($insights['critical']);
 $trend = $insights['trend'];
-$max = max(array_merge([1], array_column($trend, 'amount')));
-$points = [];
-foreach ($trend as $i => $day) $points[] = (42 + ($i / max(1, count($trend) - 1)) * 870) . ',' . (200 - ($day['amount'] / $max) * 155);
-$line = implode(' ', $points);
 $periodLabel = date('d/m/Y', strtotime($filters['from'])) . ' — ' . date('d/m/Y', strtotime($filters['to']));
 ?>
 <div class="insight-section-label"><span>01 / RESUMEN EJECUTIVO</span><span><?= esc($periodLabel) ?> · <?= esc($filters['currency']) ?></span></div>
@@ -25,14 +21,16 @@ $periodLabel = date('d/m/Y', strtotime($filters['from'])) . ' — ' . date('d/m/
     <section class="insight-panel insight-trend">
         <div class="insight-panel-heading"><div><span class="insight-overline">EVOLUCIÓN COMERCIAL</span><h2>El ritmo de tus ventas</h2><p>Importe diario · <?= esc($filters['currency']) ?></p></div><span class="insight-tag"><span class="insight-series-dot"></span> Ventas</span></div>
         <?php if ($count): ?>
-        <svg class="insight-chart" viewBox="0 0 960 240" role="img" aria-label="Ventas diarias de <?= esc($periodLabel) ?>. El detalle está disponible debajo.">
-            <defs><linearGradient id="insight-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#6657ed" stop-opacity=".24"/><stop offset="100%" stop-color="#6657ed" stop-opacity="0"/></linearGradient></defs>
-            <?php foreach ([0, 1, 2, 3] as $tick): $y = 200 - $tick * 52; ?><line x1="42" x2="912" y1="<?= $y ?>" y2="<?= $y ?>" stroke="#e9ecf4" stroke-dasharray="4 5"/><?php endforeach; ?>
-            <?php if (count($trend) > 1): ?><polygon points="42,200 <?= esc($line) ?> 912,200" fill="url(#insight-fill)"/><?php endif; ?>
-            <polyline points="<?= esc($line) ?>" fill="none" stroke="#6657ed" stroke-width="3" stroke-linejoin="round"/>
-            <?php foreach ($trend as $i => $day): $xy = explode(',', $points[$i]); ?><circle cx="<?= $xy[0] ?>" cy="<?= $xy[1] ?>" r="3" fill="#6657ed"><title><?= esc($day['label']) ?>: <?= $money($day['amount']) ?> <?= esc($filters['currency']) ?></title></circle><?php endforeach; ?>
-            <text x="42" y="228"><?= esc($trend[0]['label']) ?></text><text x="912" y="228" text-anchor="end"><?= esc($trend[count($trend) - 1]['label']) ?></text><text x="42" y="22">Máximo diario <?= $money($max) ?></text><text x="920" y="204">0</text>
-        </svg>
+        <?= chart_canvas([
+            'type' => 'bar', 'format' => 'money', 'currency' => $filters['currency'],
+            'data' => [
+                'labels' => array_column($trend, 'label'),
+                'datasets' => [
+                    ['label' => 'Período actual', 'color' => 'violet', 'data' => array_column($trend, 'amount')],
+                    ['type' => 'line', 'label' => 'Período anterior', 'color' => 'gray', 'borderDash' => [5, 4], 'data' => array_column($insights['previousTrend'] ?? [], 'amount')],
+                ],
+            ],
+        ], 'Ventas diarias de ' . $periodLabel . ' comparadas con el período anterior. El detalle está disponible debajo.', 250) ?>
         <?php else: ?><div class="insight-empty"><i class="bi bi-graph-up" aria-hidden="true"></i><strong>Un período sin ventas registradas</strong><span>Prueba otro rango de fechas o empresa para explorar su actividad.</span></div><?php endif; ?>
         <details id="insight-daily"><summary>Explorar valores diarios <i class="bi bi-chevron-down" aria-hidden="true"></i></summary><div class="insight-table-scroll"><table><thead><tr><th>Fecha</th><th class="text-end">Ventas <?= esc($filters['currency']) ?></th></tr></thead><tbody><?php foreach ($trend as $day): ?><tr><td><?= esc($day['date']) ?></td><td class="text-end"><?= $money($day['amount']) ?></td></tr><?php endforeach; ?></tbody></table></div></details>
     </section>
@@ -41,6 +39,12 @@ $periodLabel = date('d/m/Y', strtotime($filters['from'])) . ' — ' . date('d/m/
         <?php foreach ([['Stock por revisar', $critical . ' combinaciones de producto y depósito bajo el mínimo.', $critical, 'box-seam', '#insight-stock'], ['Cobranza vencida', $money($insights['overdue']) . ' ' . $filters['currency'] . ' con vencimiento anterior a hoy.', $insights['overdue'], 'wallet2', null], ['Autorización fiscal', $insights['fiscal'] . ' comprobantes pendientes o rechazados sin CAE.', $insights['fiscal'], 'shield-exclamation', null]] as [$label, $description, $value, $icon, $target]): ?>
         <div class="insight-priority"><span class="insight-priority-icon <?= $value > 0 ? 'attention' : 'clear' ?>"><i class="bi bi-<?= esc($icon) ?>" aria-hidden="true"></i></span><div><strong><?= esc($label) ?></strong><p><?= esc($description) ?></p><small><?= $value > 0 ? 'Requiere revisión' : 'Sin pendientes detectados' ?></small></div><?php if ($target): ?><a href="<?= esc($target) ?>" aria-label="Ver stock por revisar"><i class="bi bi-arrow-down-right" aria-hidden="true"></i></a><?php endif; ?></div>
         <?php endforeach; ?>
+        <?php if ($insights['balance'] > 0): ?>
+        <?= chart_canvas([
+            'type' => 'doughnut', 'format' => 'money', 'currency' => $filters['currency'],
+            'data' => ['labels' => ['Vigente', 'Vencido'], 'datasets' => [['colors' => ['green', 'red'], 'data' => [max(0, $insights['balance'] - $insights['overdue']), $insights['overdue']]]]],
+        ], 'Cuentas por cobrar: vigente frente a vencido', 130, 'codex-chart-sm mt-3') ?>
+        <?php endif; ?>
         <p class="insight-caption">Las alertas actuales no cambian con las fechas. Respetan la empresa; los saldos y ARCA también respetan la moneda.</p>
         <?php if ($filters['company_id']): ?>
         <div class="insight-detail-links"><a href="<?= site_url('ventas/cobranzas') . '?company_id=' . esc($filters['company_id']) ?>">Ver cobranzas <i class="bi bi-arrow-up-right" aria-hidden="true"></i></a><a href="<?= site_url('ventas') . '?company_id=' . esc($filters['company_id']) ?>">Revisar comprobantes <i class="bi bi-arrow-up-right" aria-hidden="true"></i></a></div>
@@ -55,6 +59,18 @@ $periodLabel = date('d/m/Y', strtotime($filters['from'])) . ' — ' . date('d/m/
     </section>
     <section class="insight-panel" id="insight-stock"><div class="insight-panel-heading"><div><span class="insight-overline">DISPONIBILIDAD</span><h2>Inventario que necesita atención</h2><p>Disponibles = existencias − reservas · todas las monedas</p></div><span class="insight-tag"><?= $critical ?> casos</span></div>
         <?php if (!$critical): ?><div class="insight-empty"><i class="bi bi-check2-circle" aria-hidden="true"></i><strong>Sin stock crítico registrado</strong><span>No hay saldos de inventario bajo el mínimo en este alcance.</span></div><?php else: ?>
+        <?php $worst = array_slice($insights['critical'], 0, 8); ?>
+        <?= chart_canvas([
+            'type' => 'bar', 'format' => 'number',
+            'data' => [
+                'labels' => array_map(static fn(array $r): string => mb_strimwidth($r['name'], 0, 28, '…'), $worst),
+                'datasets' => [
+                    ['label' => 'Disponible', 'color' => 'red', 'data' => array_map(static fn(array $r): float => (float) $r['available'], $worst)],
+                    ['label' => 'Mínimo', 'color' => 'gray', 'data' => array_map(static fn(array $r): float => (float) $r['minimum'], $worst)],
+                ],
+            ],
+            'options' => ['indexAxis' => 'y'],
+        ], 'Stock disponible frente al mínimo de los productos más comprometidos', 70 + 28 * count($worst), 'mb-3') ?>
         <div class="insight-table-scroll"><table><thead><tr><th>Producto / depósito</th><th class="text-end">Disponible</th><th class="text-end">Mínimo</th></tr></thead><tbody><?php foreach (array_slice($insights['critical'], 0, 5) as $row): ?><tr><td><strong><?= esc($row['name']) ?></strong><small><?= esc($row['sku'] . ' · ' . ($superadmin ? $row['company'] . ' · ' : '') . $row['warehouse']) ?></small></td><td class="text-end insight-danger"><?= $money($row['available']) ?></td><td class="text-end"><?= $money($row['minimum']) ?></td></tr><?php endforeach; ?></tbody></table></div>
         <span class="insight-caption">Los <?= min(5, $critical) ?> saldos más bajos de <?= $critical ?>.</span>
         <?php if ($filters['company_id']): ?><div class="insight-detail-links"><a href="<?= site_url('inventario') . '?company_id=' . esc($filters['company_id']) ?>">Explorar inventario <i class="bi bi-arrow-up-right" aria-hidden="true"></i></a></div><?php endif; ?>

@@ -229,6 +229,38 @@ class ReplenishmentAnalysisService
         ];
     }
 
+    /**
+     * Proyección diaria del stock disponible (para el gráfico "diente de sierra").
+     * Supone consumo al ritmo pronosticado y que tanto lo que está en camino como la compra sugerida
+     * llegan al cumplirse el plazo de entrega. Devuelve las curvas sin comprar y comprando hoy.
+     */
+    public static function stockProjection(array $row, int $reviewDays): array
+    {
+        $leadTime = max(1, (int) $row['lead_time']);
+        $daily = max(0.0, (float) $row['daily_demand']);
+        $horizon = min(90, $leadTime + max(1, $reviewDays) + 14);
+        $available = (float) $row['available'];
+        $onOrder = (float) $row['on_order'];
+        $quantity = (float) ($row['suggested_qty'] ?? 0);
+        $without = [];
+        $with = [];
+        $stockoutDay = null;
+        for ($day = 0; $day <= $horizon; $day++) {
+            $arrived = $day >= $leadTime;
+            $base = $available - $daily * $day + ($arrived ? $onOrder : 0.0);
+            $without[] = round(max(0.0, $base), 2);
+            $with[] = round(max(0.0, $base + ($arrived ? $quantity : 0.0)), 2);
+            if ($stockoutDay === null && $base <= 0 && $daily > 0) {
+                $stockoutDay = $day;
+            }
+        }
+
+        return [
+            'days' => range(0, $horizon), 'without' => $without, 'with' => $with, 'arrival_day' => $leadTime, 'stockout_day' => $stockoutDay,
+            'reorder_point' => (float) $row['reorder_point'], 'safety_stock' => (float) $row['safety_stock'],
+        ];
+    }
+
     // ───────────────────────────── Análisis sobre la base ─────────────────────────────
 
     public function analyze(string $companyId, array $input = []): array
@@ -706,10 +738,13 @@ class ReplenishmentAnalysisService
                     $summary['without_supplier']++;
                 } else {
                     $supplier = &$summary['suppliers'][$row['supplier_id']];
-                    $supplier ??= ['name' => $row['supplier_name'], 'lines' => 0, 'amount' => 0.0, 'critical' => 0];
+                    $supplier ??= ['name' => $row['supplier_name'], 'lines' => 0, 'amount' => 0.0, 'critical' => 0, 'by_priority' => ['critica' => 0.0, 'alta' => 0.0, 'media' => 0.0]];
                     $supplier['lines']++;
                     $supplier['amount'] = round($supplier['amount'] + $row['estimated_cost'], 2);
                     $supplier['critical'] += $row['priority'] === 'critica' ? 1 : 0;
+                    if (isset($supplier['by_priority'][$row['priority']])) {
+                        $supplier['by_priority'][$row['priority']] = round($supplier['by_priority'][$row['priority']] + $row['estimated_cost'], 2);
+                    }
                     unset($supplier);
                 }
             }

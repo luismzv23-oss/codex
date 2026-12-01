@@ -356,8 +356,25 @@ class ArcaService
 
         [$sale, $items] = PaymentFiscalPolicy::forSale($sale, $items);
         $readiness = $this->readiness($settings);
-        $payload = $this->buildPayloadPreview($sale, $documentType, $company, $settings, $items, $pointOfSale, $service);
         $environment = $settings['arca_environment'] ?? 'homologacion';
+
+        // NC/ND: ARCA exige informar el comprobante que se corrige.
+        if (in_array($documentType['category'] ?? '', ['credit_note', 'debit_note'], true)) {
+            try {
+                $sale['_cbtes_asoc'] = [$this->associatedVoucher($sale, $settings)];
+            } catch (\RuntimeException $e) {
+                return [
+                    'status' => 'rejected',
+                    'result_code' => 'ASOC',
+                    'message' => $e->getMessage(),
+                    'service_slug' => $service['slug'],
+                    'environment' => $environment,
+                    'request_payload' => [],
+                    'response_payload' => [],
+                ];
+            }
+        }
+        $payload = $this->buildPayloadPreview($sale, $documentType, $company, $settings, $items, $pointOfSale, $service);
 
         if (! $readiness['ready']) {
             return [
@@ -429,6 +446,7 @@ class ArcaService
                 'cae' => $response->cae,
                 'cae_due_date' => $response->caeDueDate,
                 'authorized_at' => $response->authorizedAt,
+                'voucher' => $response->cae ? self::fiscalVoucherFromPayload((array) $response->requestPayload, (array) $response->responsePayload) : null,
                 'request_payload' => $response->requestPayload,
                 'response_payload' => $response->responsePayload,
                 'observations' => $response->observations,
@@ -582,7 +600,7 @@ class ArcaService
         $taxProfile = $sale['customer_tax_profile'] ?? '';
         $condicionIvaReceptorId = $this->resolveIvaConditionId($taxProfile);
 
-        if ($taxProfile === 'consumidor_final' || $cbteTipo === 6 || $cbteTipo === 11) {
+        if ($taxProfile === 'consumidor_final' || in_array($cbteTipo, [6, 7, 8, 11, 12, 13], true)) {
             $docTipo = 99; // Consumidor final
             $docNro  = '0';
             $condicionIvaReceptorId = 5;
@@ -608,6 +626,7 @@ class ArcaService
             'mon_cotiz'    => (float) ($sale['exchange_rate'] ?? 1),
             'iva'          => array_values($ivaByRate),
         ];
+        if (!empty($sale['_cbtes_asoc'])) $invoiceData['cbtes_asoc'] = $sale['_cbtes_asoc'];
 
         return $client->FECAESolicitar($invoiceData);
     }
@@ -696,7 +715,7 @@ class ArcaService
 
         $docTipo = 80; // CUIT by default
         $docNro  = $sale['customer_document_snapshot'] ?? '0';
-        if ($taxProfile === 'consumidor_final' || $cbteTipo === 6 || $cbteTipo === 11) {
+        if ($taxProfile === 'consumidor_final' || in_array($cbteTipo, [6, 7, 8, 11, 12, 13], true)) {
             $docTipo = 99; // Consumidor final
             $docNro  = '0';
             $condicionIvaReceptorId = 5;
@@ -721,6 +740,7 @@ class ArcaService
             'items'         => $mtxcaItems,
             'iva_subtotals' => array_values($ivaSubtotals),
         ];
+        if (!empty($sale['_cbtes_asoc'])) $comprobante['cbtes_asoc'] = $sale['_cbtes_asoc'];
 
         return $client->autorizarComprobante($comprobante);
     }
@@ -746,6 +766,11 @@ class ArcaService
             'cae' => $cae,
             'cae_due_date' => date('Y-m-d 23:59:59', strtotime('+10 days')),
             'authorized_at' => date('Y-m-d H:i:s'),
+            'voucher' => [
+                'tipo' => (int) ($payload['cbte_tipo'] ?? 0),
+                'pto_vta' => (int) ($payload['punto_venta'] ?? 0),
+                'nro' => self::sequenceNumber((string) ($sale['sale_number'] ?? '')),
+            ],
             'request_payload' => $payload,
             'response_payload' => [
                 'cae' => $cae,
@@ -807,9 +832,10 @@ class ArcaService
         $documentType = !empty($sale['document_type_id']) ? (new \App\Models\SalesDocumentTypeModel())->find($sale['document_type_id']) : null;
         $pointOfSale = !empty($sale['point_of_sale_id']) ? (new \App\Models\SalesPointOfSaleModel())->find($sale['point_of_sale_id']) : null;
 
-        $ptoVta = (int) ($pointOfSale['afip_pos_number'] ?? 1);
-        $cbteTipo = self::afipVoucherType($documentType, $settings ?? []);
-        $number = (int) ($sale['sale_number'] ?? 0);
+        $ptoVta = (int) ($sale['arca_pto_vta'] ?? 0) ?: (int) ($pointOfSale['afip_pos_number'] ?? 1);
+        $cbteTipo = (int) ($sale['arca_cbte_tipo'] ?? 0) ?: self::afipVoucherType($documentType, $settings ?? []);
+        // El número fiscal lo asigna ARCA; "FCB-00001025" no es el número del comprobante.
+        $number = (int) ($sale['arca_cbte_nro'] ?? 0) ?: self::sequenceNumber((string) ($sale['sale_number'] ?? ''));
 
         $serviceSlug = ($sale['arca_service'] ?? null);
         if (!$serviceSlug && $documentType) {
@@ -1148,6 +1174,79 @@ class ArcaService
         ];
     }
 
+    /** Parte numérica final de una numeración interna ("FCB-00001025" → 1025). */
+    public static function sequenceNumber(string $number): int
+    {
+        return preg_match('/(\d+)\D*$/', $number, $m) ? (int) $m[1] : 0;
+    }
+
+    /**
+     * Tipo, punto de venta y número que ARCA asignó al comprobante autorizado.
+     * Acepta los payloads de WSFEv1 y WSMTXCA (pedido y respuesta).
+     */
+    public static function fiscalVoucherFromPayload(array $request, array $response): ?array
+    {
+        $cab = $response['FeCabResp'] ?? null;
+        $det = $response['FeDetResp']['FECAEDetResponse'] ?? null;
+        if (is_array($det) && isset($det[0])) $det = $det[0];
+        if (is_array($cab) && is_array($det) && !empty($det['CbteDesde'])) {
+            return ['tipo' => (int) $cab['CbteTipo'], 'pto_vta' => (int) $cab['PtoVta'], 'nro' => (int) $det['CbteDesde']];
+        }
+        $fe = $request['FeCAEReq'] ?? null;
+        if (is_array($fe) && !empty($fe['FeDetReq']['FECAEDetRequest']['CbteDesde'])) {
+            return ['tipo' => (int) $fe['FeCabReq']['CbteTipo'], 'pto_vta' => (int) $fe['FeCabReq']['PtoVta'], 'nro' => (int) $fe['FeDetReq']['FECAEDetRequest']['CbteDesde']];
+        }
+        $mtx = $response['comprobanteResponse'] ?? null;
+        if (is_array($mtx) && !empty($mtx['numeroComprobante'])) {
+            return ['tipo' => (int) $mtx['codigoTipoComprobante'], 'pto_vta' => (int) $mtx['numeroPuntoVenta'], 'nro' => (int) $mtx['numeroComprobante']];
+        }
+        $mtx = $request['comprobanteCAERequest'] ?? null;
+        if (is_array($mtx) && !empty($mtx['numeroComprobante'])) {
+            return ['tipo' => (int) $mtx['codigoTipoComprobante'], 'pto_vta' => (int) $mtx['numeroPuntoVenta'], 'nro' => (int) $mtx['numeroComprobante']];
+        }
+        return null;
+    }
+
+    /** Columnas de `sales` con el número fiscal de un resultado de authorizeSale(). */
+    public static function voucherColumns(array $result): array
+    {
+        $voucher = $result['voucher'] ?? null;
+        if (empty($result['cae']) || empty($voucher['nro'])) {
+            return [];
+        }
+        return ['arca_cbte_tipo' => (int) $voucher['tipo'], 'arca_pto_vta' => (int) $voucher['pto_vta'], 'arca_cbte_nro' => (int) $voucher['nro']];
+    }
+
+    /** Comprobante asociado (CbteAsoc) a partir de la venta de origen ya autorizada. */
+    public static function buildAssociatedVoucher(array $source, string $issuerCuit): array
+    {
+        $tipo = (int) ($source['arca_cbte_tipo'] ?? 0);
+        $ptoVta = (int) ($source['arca_pto_vta'] ?? 0);
+        $nro = (int) ($source['arca_cbte_nro'] ?? 0);
+        if (empty($source['cae']) || $tipo <= 0 || $ptoVta <= 0 || $nro <= 0) {
+            throw new \RuntimeException('El comprobante de origen ' . ($source['sale_number'] ?? '') . ' no tiene CAE o número fiscal registrado: autorícelo o consúltelo en ARCA antes de emitir la nota.');
+        }
+        return [
+            'Tipo' => $tipo,
+            'PtoVta' => $ptoVta,
+            'Nro' => $nro,
+            'Cuit' => (int) preg_replace('/\D/', '', $issuerCuit),
+            'CbteFch' => date('Ymd', strtotime((string) ($source['issue_date'] ?? 'now'))),
+        ];
+    }
+
+    private function associatedVoucher(array $sale, array $settings): array
+    {
+        if (empty($sale['source_sale_id'])) {
+            throw new \RuntimeException('La nota no indica el comprobante de origen que corrige.');
+        }
+        $source = db_connect()->table('sales')->where('id', $sale['source_sale_id'])->where('company_id', $sale['company_id'])->get()->getRowArray();
+        if (!$source) {
+            throw new \RuntimeException('El comprobante de origen de la nota no está disponible.');
+        }
+        return self::buildAssociatedVoucher($source, (string) ($settings['arca_cuit'] ?? ''));
+    }
+
     /** Send the same total as the customer invoice, including its surcharges. */
     public static function fiscalTotal(array $sale): float
     {
@@ -1236,7 +1335,7 @@ class ArcaService
 
             $docTipo = 80; // CUIT by default
             $docNro  = $sale['customer_document_snapshot'] ?? '0';
-            if ($taxProfile === 'consumidor_final' || $cbteTipo === 6 || $cbteTipo === 11) {
+            if ($taxProfile === 'consumidor_final' || in_array($cbteTipo, [6, 7, 8, 11, 12, 13], true)) {
                 $docTipo = 99; // Consumidor final
                 $docNro  = '0';
                 $condicionIvaReceptorId = 5;
@@ -1260,7 +1359,7 @@ class ArcaService
                 'mon_cotiz'     => (float) ($sale['exchange_rate'] ?? 1),
                 'items'         => $mtxcaItems,
                 'iva_subtotals' => array_values($ivaSubtotals),
-            ];
+            ] + (!empty($sale['_cbtes_asoc']) ? ['cbtes_asoc' => $sale['_cbtes_asoc']] : []);
         } else {
             $ivaByRate = [];
             foreach ($items as $item) {
@@ -1310,7 +1409,7 @@ class ArcaService
 
             $docTipo = 80; // CUIT by default
             $docNro  = $sale['customer_document_snapshot'] ?? '0';
-            if ($taxProfile === 'consumidor_final' || $cbteTipo === 6 || $cbteTipo === 11) {
+            if ($taxProfile === 'consumidor_final' || in_array($cbteTipo, [6, 7, 8, 11, 12, 13], true)) {
                 $docTipo = 99; // Consumidor final
                 $docNro  = '0';
                 $condicionIvaReceptorId = 5;
@@ -1335,7 +1434,7 @@ class ArcaService
                 'mon_id'       => ($sale['currency_code'] ?? 'ARS') === 'ARS' ? 'PES' : ($sale['currency_code'] ?? 'PES'),
                 'mon_cotiz'    => (float) ($sale['exchange_rate'] ?? 1),
                 'iva'          => array_values($ivaByRate),
-            ];
+            ] + (!empty($sale['_cbtes_asoc']) ? ['cbtes_asoc' => $sale['_cbtes_asoc']] : []);
         }
     }
 }

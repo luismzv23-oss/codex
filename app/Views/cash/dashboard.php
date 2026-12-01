@@ -2,13 +2,10 @@
 $d = $dashboard;
 $money = static fn($n) => number_format((float)$n, 2, ',', '.');
 $names = ['cash'=>'Efectivo','card'=>'Tarjeta','transfer'=>'Transferencia','qr'=>'QR','check'=>'Cheque','wallet'=>'Billetera'];
-$max = max(1, ...array_map(static fn($row) => max($row['income'],$row['expense']), array_values($d['days'])));
-$points = static function($key) use ($d, $max) {
-    $out=[]; $count=count($d['days']); $i=0;
-    foreach($d['days'] as $row) { $out[] = round(30 + $i++ * 740 / max(1,$count-1), 1).','.round(165-135*$row[$key]/$max, 1); }
-    if ($count === 1) $out[] = '770,'.round(165-135*reset($d['days'])[$key]/$max, 1);
-    return implode(' ', $out);
-};
+$cumulative = [];
+$running = 0.0;
+foreach ($d['days'] as $row) { $running += (float) $row['income'] - (float) $row['expense']; $cumulative[] = round($running, 2); }
+$dayLabels = array_map(static fn(string $day): string => date('d/m', strtotime($day)), array_keys($d['days']));
 $totalIncome = max(0.01, (float) ($d['income'] ?? 0));
 ?>
 <section class="cash-dash" aria-label="Resumen operativo de caja">
@@ -51,7 +48,7 @@ $totalIncome = max(0.01, (float) ($d['income'] ?? 0));
                 <div>
                     <span class="insight-overline">EVOLUCIÓN DIARIA</span>
                     <h2>¿Cómo se mueve el dinero?</h2>
-                    <p>Ingresos (violeta) y egresos (naranja discontinuo)</p>
+                    <p>Ingresos y egresos por día · línea: neto acumulado (eje derecho)</p>
                 </div>
                 <span class="insight-tag"><span class="insight-series-dot"></span> <?= esc($d['from']) ?> — <?= esc($d['to']) ?></span>
             </div>
@@ -62,18 +59,18 @@ $totalIncome = max(0.01, (float) ($d['income'] ?? 0));
                     <span>Prueba otro rango de fechas o selecciona otra caja para consultar la actividad.</span>
                 </div>
             <?php else: ?>
-                <svg class="insight-chart" viewBox="0 0 800 185" role="img" aria-label="Evolución diaria. Los importes exactos están en el detalle inferior.">
-                    <line x1="30" x2="770" y1="30" y2="30" stroke="#e9ecf4" stroke-dasharray="4 5"/>
-                    <line x1="30" x2="770" y1="95" y2="95" stroke="#e9ecf4" stroke-dasharray="4 5"/>
-                    <line x1="30" x2="770" y1="165" y2="165" stroke="#e9ecf4" />
-                    <polyline points="<?= esc($points('income')) ?>" fill="none" stroke="#6959e4" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-                    <polyline points="<?= esc($points('expense')) ?>" fill="none" stroke="#f97316" stroke-width="2.5" stroke-dasharray="6 4" stroke-linecap="round"/>
-                </svg>
-                <div class="d-flex justify-content-between small text-secondary mt-2">
-                    <span><?= esc($d['from']) ?></span>
-                    <span>Escala máxima: $<?= $money($max) ?></span>
-                    <span><?= esc($d['to']) ?></span>
-                </div>
+                <?= chart_canvas([
+                    'type' => 'bar', 'format' => 'money',
+                    'data' => [
+                        'labels' => $dayLabels,
+                        'datasets' => [
+                            ['label' => 'Ingresos', 'color' => 'green', 'data' => array_map(static fn(array $r): float => (float) $r['income'], array_values($d['days']))],
+                            ['label' => 'Egresos', 'color' => 'red', 'data' => array_map(static fn(array $r): float => (float) $r['expense'], array_values($d['days']))],
+                            ['type' => 'line', 'label' => 'Neto acumulado', 'color' => 'violet', 'axis' => 'y1', 'data' => $cumulative],
+                        ],
+                    ],
+                    'options' => ['scales' => ['y1' => ['beginAtZero' => false]]],
+                ], 'Ingresos y egresos diarios con el neto acumulado. Los importes exactos están en el detalle inferior.', 240) ?>
             <?php endif; ?>
             <details>
                 <summary>Ver importes por día <i class="bi bi-chevron-down" aria-hidden="true"></i></summary>
@@ -103,6 +100,13 @@ $totalIncome = max(0.01, (float) ($d['income'] ?? 0));
                 </div>
                 <span class="insight-tag">Total: $<?= $money($d['income']) ?></span>
             </div>
+            <?php $positive = array_filter($d['methods'], static fn($amount) => $amount > 0); if ($positive): ?>
+                <?= chart_canvas([
+                    'type' => 'doughnut', 'format' => 'money',
+                    'data' => ['labels' => array_values(array_map(static fn($m) => $names[$m] ?? ucfirst((string) $m), array_keys($positive))),
+                        'datasets' => [['colors' => array_slice(['violet', 'green', 'blue', 'orange', 'amber', 'gray', 'red'], 0, count($positive)), 'data' => array_values(array_map('floatval', $positive))]]],
+                ], 'Ingresos por medio de cobro', 150, 'codex-chart-sm mb-3') ?>
+            <?php endif; ?>
             <?php $hasIncome = false; foreach($d['methods'] as $method => $amount): if($amount <= 0) continue; $hasIncome = true; $pct = round(($amount / $totalIncome) * 100, 1); ?>
                 <div class="cash-method-rank">
                     <div>

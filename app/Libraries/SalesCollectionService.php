@@ -160,7 +160,7 @@ class SalesCollectionService
         $extra['exchange_rate']=$payment['exchange_rate'] ?? 1;
         foreach (['currency_code','exchange_rate'] as $field) if (isset($payment[$field])) $extra[$field]=$payment[$field];
         $result = $this->cash->registerMovement($extra+['company_id' => $session['company_id'], 'cash_session_id' => $session['id'], 'cash_register_id' => $session['cash_register_id'],
-            'movement_type' => $sign > 0 ? 'customer_receipt' : ($type === 'advance_refund' ? 'customer_refund' : 'receipt_reversal'), 'payment_method' => $payment['payment_method'],
+            'movement_type' => $sign > 0 ? 'customer_receipt' : (in_array($type, ['advance_refund', 'sale_return_refund'], true) ? 'customer_refund' : 'receipt_reversal'), 'payment_method' => $payment['payment_method'],
             'gateway_id' => $payment['gateway_id'] ?? null, 'cash_check_id' => $payment['cash_check_id'] ?? null,
             'external_reference' => isset($payment['external_reference']) ? mb_substr($payment['external_reference'], 0, 120) : null, 'amount' => $sign * (float) $payment['amount'],
             'notes' => $payment['external_reference'] ?? null,
@@ -416,6 +416,33 @@ class SalesCollectionService
             if (!(new SalePaymentModel())->insert(['sale_id' => $saleId, 'sales_receipt_id' => $id, 'payment_method' => 'credit_transfer', 'amount' => -$credit, 'status' => 'confirmed', 'reference' => $returnId, 'paid_at' => date('Y-m-d H:i:s')])) throw new RuntimeException('No se pudo trasladar el saldo a favor.');
             (new CollectionAccountingService())->post($companyId, 'return_credit', $id, $userId, 'receivable', 'customer_advances', $credit, 'Saldo a favor por devolucion ' . $returnId);
             $this->refresh($saleId);
+        });
+    }
+
+    /**
+     * Reintegra en caja/banco lo cobrado de más tras una nota de crédito.
+     * Devuelve el importe reintegrado (0 si la venta no quedó con pago excedente).
+     */
+    public function refundSaleReturn(string $companyId, string $saleId, string $returnId, string $method, string $userId): float
+    {
+        if (!in_array($method, ['cash', 'transfer'], true)) throw new RuntimeException('El reintegro debe ser en efectivo o por transferencia.');
+        return $this->transaction($companyId, function () use ($companyId, $saleId, $returnId, $method, $userId) {
+            $sale = $this->lock('sales', $saleId, $companyId);
+            $return = db_connect()->table('sale_returns')->where('id', $returnId)->where('sale_id', $saleId)->where('status', 'confirmed')->get()->getRowArray();
+            if (!$return) throw new RuntimeException('Nota de credito no disponible.');
+            if (db_connect()->table('sale_payments')->where('sale_id', $saleId)->where('payment_method', 'refund')->where('reference', $returnId)->countAllResults()) return 0.0;
+            $net = (new SalesIntegrityService())->netReceivableTotal($sale, db_connect()->table('sale_items')->where('sale_id', $saleId)->get()->getResultArray());
+            $paid = PaymentIntegrityService::paid((new SalePaymentModel())->where('sale_id', $saleId)->findAll());
+            $refund = round(min($paid - $net, (float) $return['total']), 2);
+            if ($refund <= 0) return 0.0;
+            $session = $this->session($companyId);
+            $reference = 'Reintegro NC ' . ($return['credit_note_number'] ?: $return['return_number']) . ' / ' . ($sale['sale_number'] ?? '');
+            $this->movement($session, ['payment_method' => $method, 'amount' => $refund, 'currency_code' => $sale['currency_code'] ?? null, 'external_reference' => $reference], 'sale_return_refund', $returnId, $userId, -1);
+            if (!(new SalePaymentModel())->insert(['sale_id' => $saleId, 'payment_method' => 'refund', 'amount' => -$refund, 'status' => 'confirmed', 'reference' => $returnId,
+                'notes' => $reference . ' (' . ($method === 'cash' ? 'efectivo' : 'transferencia') . ')', 'paid_at' => date('Y-m-d H:i:s')])) throw new RuntimeException('No se pudo registrar el reintegro.');
+            (new CollectionAccountingService())->post($companyId, 'sale_return_refund', $returnId, $userId, 'receivable', CollectionAccountingService::paymentAccount($method), $refund, $reference);
+            $this->refresh($saleId);
+            return $refund;
         });
     }
 

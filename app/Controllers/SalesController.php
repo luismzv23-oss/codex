@@ -2037,11 +2037,25 @@ class SalesController extends BaseController
             return redirect()->to($this->salesRoute('ventas', $context['company']['id']))->with('error', 'La venta tiene notas de crédito fiscales emitidas: acreditá el saldo restante con otra nota de crédito en lugar de cancelarla.');
         }
         (new \App\Libraries\DeliveryNoteInvoicingService())->assertInvoiceCanCancel($context['company']['id'], $sale);
-        (new \App\Libraries\SalesCollectionService())->assertSaleCanCancel($context['company']['id'], $id);
 
         if (in_array($sale['status'], ['cancelled', 'returned_total'], true)) {
             return redirect()->to($this->salesRoute('ventas', $context['company']['id']))->with('error', 'La venta ya no puede cancelarse.');
         }
+
+        // Con CAE la venta existe para ARCA: se corrige con nota de crédito. Sin CAE se anula
+        // y los cobros directos (kiosco/POS, sin recibo) se reintegran en la misma operación.
+        $collections = new \App\Libraries\SalesCollectionService(null, new CashService($this->roleSlug() === 'vendedor' ? (string) ($this->currentUser()['id'] ?? '') : null));
+        $refunded = 0.0;
+        if (($sale['status'] ?? '') !== 'draft') {
+            $paid = \App\Libraries\PaymentIntegrityService::paid($this->salePayments($id));
+            if (!empty($sale['cae']) && $paid > 0) {
+                return redirect()->to($this->salesRoute('ventas', $context['company']['id']))->with('error', 'La factura ' . $sale['sale_number'] . ' está autorizada en ARCA y cobrada: emití una Nota de crédito para devolver la mercadería y el dinero.');
+            }
+            if (empty($sale['cae'])) {
+                $refunded = $collections->refundDirectPaymentsForCancellation($context['company']['id'], $id, $this->currentUser()['id']);
+            }
+        }
+        $collections->assertSaleCanCancel($context['company']['id'], $id);
 
         $db = db_connect();
 
@@ -2055,6 +2069,7 @@ class SalesController extends BaseController
                 $this->releaseReservationsForSale($context['company']['id'], $sale, $items, 'cancelled');
             } elseif (in_array($category, ['delivery_note', 'invoice', 'ticket'], true) && (int) ($documentType['impacts_stock'] ?? 0) === 1) {
                 $this->restockDeliveredSale($context['company']['id'], $sale, $items, 'ANULACION VENTA');
+                $restocked = true;
             }
         }
 
@@ -2068,7 +2083,7 @@ class SalesController extends BaseController
 
 
         if (!$db->transStatus()) {
-            return redirect()->to($this->salesRoute('ventas', $context['company']['id']))->with('error', 'No se pudo cancelar la venta.');
+            throw new \RuntimeException('No se pudo cancelar la venta.');
         }
 
         (new \App\Libraries\DeliveryNoteInvoicingService())->syncOrder($context['company']['id'], $id);
@@ -2079,7 +2094,10 @@ class SalesController extends BaseController
         $this->logAudit($context['company']['id'], 'sales', 'sale', $id, 'cancel', $sale, (new SaleModel())->find($id));
         $this->logDocumentEvent($context['company']['id'], 'sales', 'sale', $id, 'cancelled', ['sale_number' => $sale['sale_number'] ?? null]);
 
-        return redirect()->to($this->salesRoute('ventas', $context['company']['id']))->with('message', 'Venta cancelada correctamente.');
+        $message = 'Venta ' . $sale['sale_number'] . ' cancelada.' . (!empty($restocked) ? ' Stock reingresado.' : '');
+        if ($refunded > 0) $message .= ' Reintegro registrado en caja: $' . number_format($refunded, 2, ',', '.') . '.';
+
+        return redirect()->to($this->salesRoute('ventas', $context['company']['id']))->with('message', $message);
     }
 
     public function approveCommercialAuthorization(string $saleId)
@@ -2326,7 +2344,8 @@ class SalesController extends BaseController
         $returnNumber ??= $this->nextSequenceNumber($companyId, 'NC', 'NC', $sale['branch_id'] ?? null);
 
         $returnTotal = 0.0;
-        $returnId = (new SaleReturnModel())->insert([
+        $returnModel = new SaleReturnModel();
+        $returnId = $returnModel->insert([
             'sale_id' => $id,
             'warehouse_id' => $restock ? $warehouseId : null,
             'return_number' => $returnNumber,
@@ -2340,6 +2359,9 @@ class SalesController extends BaseController
             'reason' => $reason,
             'created_by' => $userId,
         ], true);
+        if (!$returnId) {
+            throw new \RuntimeException('No se pudo registrar la nota de crédito' . ($returnModel->errors() ? ': ' . implode(' ', $returnModel->errors()) : '. Verificá que la base de datos esté actualizada (php spark migrate).'));
+        }
 
         foreach ($items as $item) {
             $lineTotal = (float) $item['unit_price'] * (float) $item['quantity'];

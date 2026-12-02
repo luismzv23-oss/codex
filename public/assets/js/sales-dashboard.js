@@ -114,7 +114,7 @@
             if(!response.ok || !doc.querySelector('.sales-shell') || error)throw new Error(error?.textContent.trim() || 'No se pudo confirmar la operación. Revisa el listado antes de reintentar.');
             message=doc.querySelector('.alert-success')?.textContent.trim() || 'Operación completada.';
             window.showCodexToast?.(message,'success');
-        }catch(error){message=error.message;}
+        }catch(error){message=error.message;window.showCodexToast?.(message,'error');}
         finally{busy=false;editingAction=false;buttons.forEach(el=>{el.disabled=false;});await refresh(true);if(message)status.textContent=message;}
     });
     const timer=setInterval(()=>{if(!shell.isConnected)clearInterval(timer);else refresh();},60000);

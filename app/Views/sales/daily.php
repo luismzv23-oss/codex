@@ -174,7 +174,7 @@
                                             </form>
                                         <?php endif; ?>
                                         <?php if (in_array($sale['status'], ['draft', 'confirmed'], true) && $context['canManage']): ?>
-                                            <form method="post" action="<?= site_url('ventas/' . $sale['id'] . '/cancelar' . (! empty($companies) ? '?company_id=' . $selectedCompanyId : '')) ?>" class="d-inline">
+                                            <form method="post" action="<?= site_url('ventas/' . $sale['id'] . '/cancelar' . (! empty($companies) ? '?company_id=' . $selectedCompanyId : '')) ?>" class="d-inline" onsubmit="return confirm(<?= esc(json_encode('¿Cancelar ' . $sale['sale_number'] . '? Se devolverá el stock y, si está cobrada, se registrará el reintegro en caja.', JSON_UNESCAPED_UNICODE), 'attr') ?>)">
                                                 <?= csrf_field() ?>
                                                 <button class="btn btn-sm btn-outline-warning icon-btn" title="Cancelar" aria-label="Cancelar"><i class="bi bi-x-circle"></i></button>
                                             </form>

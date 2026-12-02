@@ -160,7 +160,7 @@ class SalesCollectionService
         $extra['exchange_rate']=$payment['exchange_rate'] ?? 1;
         foreach (['currency_code','exchange_rate'] as $field) if (isset($payment[$field])) $extra[$field]=$payment[$field];
         $result = $this->cash->registerMovement($extra+['company_id' => $session['company_id'], 'cash_session_id' => $session['id'], 'cash_register_id' => $session['cash_register_id'],
-            'movement_type' => $sign > 0 ? 'customer_receipt' : (in_array($type, ['advance_refund', 'sale_return_refund'], true) ? 'customer_refund' : 'receipt_reversal'), 'payment_method' => $payment['payment_method'],
+            'movement_type' => $sign > 0 ? 'customer_receipt' : (in_array($type, ['advance_refund', 'sale_return_refund', 'sale_cancel_refund'], true) ? 'customer_refund' : 'receipt_reversal'), 'payment_method' => $payment['payment_method'],
             'gateway_id' => $payment['gateway_id'] ?? null, 'cash_check_id' => $payment['cash_check_id'] ?? null,
             'external_reference' => isset($payment['external_reference']) ? mb_substr($payment['external_reference'], 0, 120) : null, 'amount' => $sign * (float) $payment['amount'],
             'notes' => $payment['external_reference'] ?? null,
@@ -446,6 +446,44 @@ class SalesCollectionService
         });
     }
 
+    /**
+     * Al anular una venta sin CAE, devuelve los cobros registrados directamente en la
+     * venta (kiosco/POS, sin recibo): egreso de caja por el mismo medio, pago negativo
+     * y asiento inverso del cobro. Devuelve el total reintegrado.
+     */
+    public function refundDirectPaymentsForCancellation(string $companyId, string $saleId, string $userId): float
+    {
+        return $this->transaction($companyId, function () use ($companyId, $saleId, $userId) {
+            $sale = $this->lock('sales', $saleId, $companyId);
+            $db = db_connect();
+            $payments = $db->table('sale_payments')->where('sale_id', $saleId)->where('sales_receipt_id', null)
+                ->whereNotIn('payment_method', ['refund', 'credit_transfer'])->where('amount >', 0)->get()->getResultArray();
+            $payments = array_values(array_filter($payments, static fn(array $p): bool => PaymentIntegrityService::settled($p)));
+            if ($payments === []) return 0.0;
+            $session = null;
+            $total = 0.0;
+            foreach ($payments as $payment) {
+                if ($db->table('sale_payments')->where('sale_id', $saleId)->where('payment_method', 'refund')->where('reference', $payment['id'])->countAllResults()) continue;
+                if (!empty($payment['cash_check_id'])) throw new RuntimeException('La venta se cobró con cheque: gestioná el cheque desde Caja antes de cancelarla.');
+                $method = (string) ($payment['payment_method'] ?? '');
+                $account = CollectionAccountingService::paymentAccount($method);
+                if ($session === null) {
+                    try { $session = $this->session($companyId, $sale['cash_register_id'] ?: null); }
+                    catch (RuntimeException $e) { $session = $this->session($companyId); }
+                }
+                $amount = round((float) $payment['amount'], 2);
+                $reference = 'Reintegro por cancelacion ' . ($sale['sale_number'] ?? '');
+                $this->movement($session, ['amount' => $amount, 'external_reference' => $reference, 'currency_code' => $sale['currency_code'] ?? null] + $payment, 'sale_cancel_refund', $payment['id'], $userId, -1);
+                if (!(new SalePaymentModel())->insert(['sale_id' => $saleId, 'payment_method' => 'refund', 'amount' => -$amount, 'status' => 'confirmed', 'reference' => $payment['id'],
+                    'notes' => $reference, 'paid_at' => date('Y-m-d H:i:s')])) throw new RuntimeException('No se pudo registrar el reintegro.');
+                (new CollectionAccountingService())->post($companyId, 'sale_cancel_refund', $payment['id'], $userId, 'receivable', $account, $amount, $reference);
+                $total += $amount;
+            }
+            $this->refresh($saleId);
+            return round($total, 2);
+        });
+    }
+
     public function refresh(string $saleId): void
     {
         $db = db_connect();
@@ -467,7 +505,7 @@ class SalesCollectionService
         $sale=db_connect()->table('sales')->where('company_id',$companyId)->where('id',$saleId)->get()->getRowArray();
         if (!$sale) throw new RuntimeException('Venta no disponible.');
         if (PaymentIntegrityService::paid((new SalePaymentModel())->where('sale_id',$saleId)->findAll()) > 0) {
-            throw new RuntimeException('La venta tiene cobros aplicados. Anula los recibos correspondientes o utiliza el circuito de devoluciones antes de cancelar.');
+            throw new RuntimeException('La venta tiene cobros aplicados mediante recibos de cobranza. Anulá primero esos recibos en Ventas > Cobranzas y luego cancelá la venta.');
         }
         $pending=db_connect()->table('sales_receipt_items i')->join('sales_receipts r','r.id=i.sales_receipt_id')->where('r.company_id',$companyId)->where('i.sale_id',$saleId)->whereIn('r.status',['pending', 'partial'])->countAllResults();
         if ($pending) throw new RuntimeException('Anula primero los recibos pendientes vinculados a esta venta.');

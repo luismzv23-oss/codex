@@ -2744,7 +2744,7 @@ class SalesController extends BaseController
         $model     = new SalesDocumentTypeModel();
 
         if ($isDefault) {
-            $model->where('company_id', $companyId)->set(['is_default' => 0])->update();
+            $model->where('company_id', $companyId)->where('channel', trim((string) $this->request->getPost('channel')) ?: 'standard')->set(['is_default' => 0])->update();
         }
 
         $model->insert([
@@ -2804,7 +2804,7 @@ class SalesController extends BaseController
         $isDefault = $this->request->getPost('is_default') === '1' ? 1 : 0;
 
         if ($isDefault) {
-            $model->where('company_id', $companyId)->set(['is_default' => 0])->update();
+            $model->where('company_id', $companyId)->where('channel', trim((string) $this->request->getPost('channel')) ?: 'standard')->set(['is_default' => 0])->update();
         }
 
         $model->update($id, [
@@ -2881,8 +2881,11 @@ class SalesController extends BaseController
     private function defaultDocumentType(string $companyId, string $channel = 'standard'): ?array
 
     {
+        // El predeterminado vale solo para su canal: la Factura A predeterminada de la
+        // venta común no debe convertirse en el "Ticket" del kiosco.
         $customDefault = (new SalesDocumentTypeModel())
             ->where('company_id', $companyId)
+            ->where('channel', $channel)
             ->where('is_default', 1)
             ->where('active', 1)
             ->first();

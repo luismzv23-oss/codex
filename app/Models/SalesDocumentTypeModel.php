@@ -41,7 +41,12 @@ class SalesDocumentTypeModel extends BaseUuidModel
 
     public function setDefault(string $documentTypeId, string $companyId): bool
     {
-        $this->where('company_id', $companyId)->set(['is_default' => 0])->update();
+        $document = $this->where('company_id', $companyId)->find($documentTypeId);
+        if (! $document) {
+            return false;
+        }
+        // Un predeterminado por canal (venta común y kiosco son independientes).
+        $this->where('company_id', $companyId)->where('channel', $document['channel'] ?: 'standard')->set(['is_default' => 0])->update();
         return (bool) $this->update($documentTypeId, ['is_default' => 1]);
     }
 }
